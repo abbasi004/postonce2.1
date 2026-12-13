@@ -305,7 +305,7 @@ setInterval(() => {
 const QUEUES_FILE = path.join(DATA, 'queues.json');
 const OLD_QUEUE_FILE = path.join(DATA, 'queue.json'); // single-queue version, migrated to "main"
 const GAPS = [30, 60, 120, 240, 360]; // allowed minutes between videos when posting 2 or 3 a day
-const defaultQueue = () => ({ enabled: false, folderId: '', time: '09:00', tz: 'UTC', caption: '', posted: [], lastRunDate: '', lastStatus: '', perDay: 1, gap: 120, cycleDate: '', cycleCount: 0, lastPostAt: 0 });
+const defaultQueue = () => ({ enabled: false, folderId: '', time: '09:00', tz: 'UTC', caption: '', posted: [], lastRunDate: '', lastStatus: '', perDay: 1, gap: 120, cycleDate: '', cycleCount: 0, lastPostAt: 0, startToday: false });
 let queues = {};
 try {
   queues = JSON.parse(fs.readFileSync(QUEUES_FILE, 'utf8'));
@@ -330,6 +330,11 @@ function getQueue(cid) {
   }
   return q;
 }
+function nextDateStr(d) {
+  const t = new Date(d + 'T00:00:00Z');
+  t.setUTCDate(t.getUTCDate() + 1);
+  return t.toISOString().slice(0, 10);
+}
 function prevDate(d) {
   const t = new Date(d + 'T00:00:00Z');
   t.setUTCDate(t.getUTCDate() - 1);
@@ -350,7 +355,7 @@ function extractFolderId(input) {
   return /^[A-Za-z0-9_-]{10,}$/.test(s) ? s : '';
 }
 
-function nowIn(tz) {
+function nowIn(tz, at = Date.now()) {
   try {
     const parts = new Intl.DateTimeFormat('en-CA', {
       timeZone: tz,
@@ -360,12 +365,88 @@ function nowIn(tz) {
       hour: '2-digit',
       minute: '2-digit',
       hourCycle: 'h23',
-    }).formatToParts(new Date());
+    }).formatToParts(new Date(at));
     const g = (t) => parts.find((p) => p.type === t).value;
     return { date: g('year') + '-' + g('month') + '-' + g('day'), time: g('hour') + ':' + g('minute') };
   } catch (e) {
-    const d = new Date().toISOString();
+    const d = new Date(at).toISOString();
     return { date: d.slice(0, 10), time: d.slice(11, 16) };
+  }
+}
+
+function minutesOf(t) {
+  return parseInt(t.slice(0, 2), 10) * 60 + parseInt(t.slice(3, 5), 10);
+}
+// "today", "tomorrow" or a date, in the queue's time zone
+function dayWord(q, at, now) {
+  const a = nowIn(q.tz, at);
+  const n = nowIn(q.tz, now);
+  if (a.date === n.date) return 'today';
+  if (a.date === nextDateStr(n.date)) return 'tomorrow';
+  return a.date;
+}
+// Describes when the next queue video goes out: state is off | due | waiting | next_day
+function queueSchedule(q, now = Date.now()) {
+  if (!q.enabled) return { state: 'off' };
+  const n = nowIn(q.tz, now);
+  const key = n.time >= q.time ? n.date : prevDate(n.date);
+  const minuteStart = now - (now % 60000);
+  const untilStart = (minutesOf(q.time) - minutesOf(n.time)) * 60000; // negative once today's start time has passed
+  const DAY = 24 * 60 * 60 * 1000;
+  const wrap = (state, nextAt, index) => ({
+    state,
+    nextAt,
+    index,
+    total: q.perDay,
+    day: dayWord(q, nextAt, now),
+    at: nowIn(q.tz, nextAt).time,
+  });
+  // today's videos were skipped or already finished before today's start time arrived
+  if (q.cycleDate === n.date && n.time < q.time && q.cycleCount >= q.perDay) {
+    return wrap('next_day', minuteStart + untilStart + DAY, 1);
+  }
+  if (q.cycleDate !== key) {
+    if (n.time >= q.time) return { state: 'due', nextAt: now, index: 1, total: q.perDay };
+    return wrap('waiting', minuteStart + untilStart, 1);
+  }
+  if (q.cycleCount < q.perDay) {
+    const dueAt = q.cycleCount === 0 ? now : q.lastPostAt + q.gap * 60 * 1000;
+    const index = q.cycleCount + 1;
+    if (dueAt <= now) return { state: 'due', nextAt: now, index, total: q.perDay };
+    return wrap('waiting', dueAt, index);
+  }
+  // all of this cycle's videos are done: the next cycle starts at the daily time
+  const nextStart = n.time < q.time ? minuteStart + untilStart : minuteStart + untilStart + DAY;
+  return wrap('next_day', nextStart, 1);
+}
+
+// After saving: if today's time has already passed and today's videos have not started,
+// either start them now (when "Start today" is on) or wait for the next daily time.
+function settleStart(q, now = Date.now()) {
+  const n = nowIn(q.tz, now);
+  const key = n.time >= q.time ? n.date : prevDate(n.date);
+  if (!q.enabled || q.cycleDate === key || n.time < q.time) return false;
+  if (q.startToday) return true;
+  q.cycleDate = key;
+  q.cycleCount = q.perDay;
+  q.lastPostAt = now;
+  return false;
+}
+
+// Skip the videos that are still waiting in the current day's cycle
+function skipToday(q, now = Date.now()) {
+  const n = nowIn(q.tz, now);
+  const cur = n.time >= q.time ? n.date : prevDate(n.date);
+  if (q.cycleDate === cur) {
+    q.cycleCount = q.perDay;
+  } else if (n.time >= q.time) {
+    q.cycleDate = cur;
+    q.cycleCount = q.perDay;
+    q.lastPostAt = now;
+  } else {
+    q.cycleDate = n.date;
+    q.cycleCount = q.perDay;
+    q.lastPostAt = now;
   }
 }
 
@@ -699,10 +780,14 @@ app.post('/queue/get', (req, res) => {
     time: q.time,
     perDay: q.perDay,
     gap: q.gap,
+    startToday: q.startToday,
     caption: q.caption,
     lastStatus: q.lastStatus,
     postedCount: q.posted.length,
     running: queueBusy.has(c.id),
+    serverNow: Date.now(),
+    sched: queueSchedule(q),
+    accounts: getAccounts(c.id).map((a) => a.name),
   });
 });
 
@@ -737,17 +822,22 @@ app.post('/queue/save', (req, res) => {
   q.tz = tz;
   q.caption = String(req.body.caption || '').slice(0, 2000);
   q.enabled = req.body.enabled === '1';
+  q.startToday = req.body.startToday === '1';
 
-  // If today's start time has already passed and no cycle exists yet, wait until tomorrow instead of posting immediately
-  const n = nowIn(tz);
-  const key = n.time >= time ? n.date : prevDate(n.date);
-  if (q.cycleDate !== key && n.time >= time) {
-    q.cycleDate = key;
-    q.cycleCount = q.perDay;
-    q.lastPostAt = Date.now();
-  }
+  const startsNow = settleStart(q);
   saveQueues();
-  res.json({ ok: true });
+  res.json({ ok: true, startsNow, sched: queueSchedule(q) });
+});
+
+app.post('/queue/skip-today', (req, res) => {
+  if (!authed(req.body.password)) return res.status(401).json({ error: 'Wrong password' });
+  const c = getChannel(req, res);
+  if (!c) return;
+  const q = getQueue(c.id);
+  if (!q.enabled) return res.status(400).json({ error: 'Daily posting is off' });
+  skipToday(q);
+  saveQueues();
+  res.json({ ok: true, sched: queueSchedule(q) });
 });
 
 app.post('/queue/list', async (req, res) => {
@@ -955,7 +1045,11 @@ app.get('/', (req, res) => {
   .url{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:13px;color:var(--primary);margin:3px 0 7px;text-decoration:none}
   .acts{display:flex;gap:6px}
   .empty{text-align:center;color:var(--muted);padding:18px 8px;font-size:14px}
-  .switch{position:relative;width:44px;height:26px;flex:none}
+  .timer{background:linear-gradient(135deg,var(--primary),var(--primary2));color:#fff;border-radius:12px;padding:12px 14px;text-align:center}
+  .timer .tl{font-size:12px;opacity:.9}
+  .timer .tt{font-size:30px;font-weight:800;letter-spacing:1px;font-variant-numeric:tabular-nums;margin:2px 0}
+  .timer .ts{font-size:12px;opacity:.9}
+  .switch{display:block;position:relative;width:44px;height:26px;flex:none;margin:0}
   .switch input{opacity:0;width:0;height:0;position:absolute}
   .slider{position:absolute;inset:0;background:#c7cad6;border-radius:26px;transition:.2s;cursor:pointer}
   .slider:before{content:"";position:absolute;height:20px;width:20px;left:3px;top:3px;background:#fff;border-radius:50%;transition:.2s}
@@ -1010,6 +1104,8 @@ app.get('/', (req, res) => {
 
   <section class="panel" id="tab-queue">
     <div class="card stack">
+      <div class="timer"><div class="tl" id="qtl">Next video in</div><div class="tt" id="qtt">--:--:--</div><div class="ts" id="qts">Unlock to see the timer</div></div>
+      <div class="muted" id="qacc"></div>
       <div><h2>Daily video queue</h2><div class="muted">Posts 1 to 3 videos a day from a Google Drive folder, in file-name order.</div></div>
       <div id="qmsg"></div>
       <div>
@@ -1019,6 +1115,10 @@ app.get('/', (req, res) => {
       <div class="row">
         <div class="grow"><label class="l" for="qtime">Post every day at</label><input class="in" type="time" id="qtime" value="09:00"></div>
         <div><label class="l">Daily posting</label><label class="switch"><input type="checkbox" id="qon"><span class="slider"></span></label></div>
+      </div>
+      <div class="row">
+        <label class="switch"><input type="checkbox" id="qstart"><span class="slider"></span></label>
+        <div class="grow"><b style="font-size:14px">Start today if the time has passed</b><div class="muted">Off (recommended): the first video waits for the next daily time.</div></div>
       </div>
       <div class="row">
         <div class="grow"><label class="l" for="qper">Videos per day</label>
@@ -1035,6 +1135,7 @@ app.get('/', (req, res) => {
         <button class="btn grow" id="qnow" type="button">Post next now</button>
       </div>
       <div class="muted" id="qstatus"></div>
+      <button class="btn sm" id="qskip" type="button">Skip the videos still waiting today</button>
     </div>
     <div class="card" id="qlistcard" style="display:none"><h2>Videos in folder</h2><div id="qlist"></div></div>
   </section>
@@ -1124,7 +1225,7 @@ async function loadChannels(quiet){
     return true;
   }catch(err){if(!quiet)toast('Could not connect. Try again.','bad');return false}
 }
-function resetPanels(){out.innerHTML='';$('outcard').style.display='none';lklist.innerHTML='';acc.innerHTML='';sch.innerHTML='';qlist.innerHTML='';$('qlistcard').style.display='none';qmsg.innerHTML='';qstatus.textContent='';setBadge(0)}
+function resetPanels(){qInfo=null;$('qacc').textContent='';$('qtt').textContent='--:--:--';$('qtl').textContent='Next video in';$('qts').textContent='Unlock to see the timer';out.innerHTML='';$('outcard').style.display='none';lklist.innerHTML='';acc.innerHTML='';sch.innerHTML='';qlist.innerHTML='';$('qlistcard').style.display='none';qmsg.innerHTML='';qstatus.textContent='';setBadge(0)}
 async function unlock(){
   if(!needPw())return;
   var ok=await loadChannels();
@@ -1285,6 +1386,36 @@ $('clearposted').addEventListener('click',async function(){
 });
 
 /* ---------- queue ---------- */
+var qInfo=null,qOffset=0,qDueTimer=null;
+function pad2(n){return (n<10?'0':'')+n}
+function fmtLeft(ms){var t=Math.max(0,Math.floor(ms/1000));return pad2(Math.floor(t/3600))+':'+pad2(Math.floor((t%3600)/60))+':'+pad2(t%60)}
+function setTimer(g){qInfo=g;qOffset=g.serverNow-Date.now();var a=g.accounts||[];$('qacc').textContent=a.length?('Posts to '+a.length+' account'+(a.length===1?'':'s')+': '+a.map(function(n){return '@'+n}).join(', ')):'No accounts in this channel yet';drawTimer()}
+function drawTimer(){
+  var tl=$('qtl'),tt=$('qtt'),ts=$('qts');
+  if(!qInfo){return}
+  var s=qInfo.sched||{state:'off'};
+  if(qInfo.running){tl.textContent='Posting now';tt.textContent='...';ts.textContent='This takes a few minutes';return}
+  if(s.state==='off'){tl.textContent='Daily posting is off';tt.textContent='--:--:--';ts.textContent='Turn it on and tap Save to start';return}
+  var left=s.nextAt-(Date.now()+qOffset);
+  if(s.state==='due'||left<=0){
+    tl.textContent='Posting any moment';tt.textContent='00:00:00';ts.textContent='Video '+s.index+' of '+s.total+' for today';
+    if(!qDueTimer){qDueTimer=setTimeout(function(){qDueTimer=null;if(pw.value)refreshQueue()},10000)}
+    return;
+  }
+  tt.textContent=fmtLeft(left);
+  tl.textContent='Next video in';
+  ts.textContent='Video '+s.index+' of '+s.total+(s.day?' - '+s.day+' at '+s.at:'');
+}
+setInterval(drawTimer,1000);
+async function refreshQueue(){
+  try{
+    var g=await post('/queue/get');
+    if(g.error)return;
+    qstatus.textContent=(g.running?'Working... ':'')+(g.lastStatus||'No posts yet.')+' ('+g.postedCount+' posted so far)';
+    setTimer(g);
+  }catch(err){}
+}
+setInterval(function(){if(currentTab==='queue'&&pw.value)refreshQueue()},30000);
 function syncGap(){qgapbox.style.display=qper.value==='1'?'none':'block'}
 qper.addEventListener('change',syncGap);syncGap();
 async function loadQueueList(){
@@ -1305,21 +1436,37 @@ async function loadQueue(){
     var g=await post('/queue/get');
     if(g.error){toast(g.error,'bad');return}
     qfolder.value=g.folderId?('https://drive.google.com/drive/folders/'+g.folderId):'';
-    qtime.value=g.time;qcap.value=g.caption;qon.checked=g.enabled;qper.value=String(g.perDay);qgap.value=String(g.gap);syncGap();
+    qtime.value=g.time;qcap.value=g.caption;qon.checked=g.enabled;qper.value=String(g.perDay);qgap.value=String(g.gap);$('qstart').checked=!!g.startToday;syncGap();
     qmsg.innerHTML='';
     if(!g.configured)qmsg.appendChild(el('div','notice warn','DRIVE_API_KEY is not set in Railway yet.'));
     if(!g.persistent)qmsg.appendChild(el('div','notice warn','No permanent storage (DATA_DIR is not set). After a redeploy the queue would start over and repost old videos.'));
     qstatus.textContent=(g.running?'Working... ':'')+(g.lastStatus||'No posts yet.')+' ('+g.postedCount+' posted so far)';
+    setTimer(g);
     if(g.folderId&&g.configured)loadQueueList();else $('qlistcard').style.display='none';
   }catch(err){toast('Could not load the queue. Try again.','bad')}
 }
 $('qsave').addEventListener('click',async function(){
   if(!needPw())return;
   try{
-    var j=await post('/queue/save',{folder:qfolder.value,time:qtime.value,perDay:qper.value,gap:qgap.value,caption:qcap.value,enabled:qon.checked?'1':'0',tz:Intl.DateTimeFormat().resolvedOptions().timeZone});
+    var j=await post('/queue/save',{folder:qfolder.value,time:qtime.value,perDay:qper.value,gap:qgap.value,caption:qcap.value,enabled:qon.checked?'1':'0',startToday:$('qstart').checked?'1':'0',tz:Intl.DateTimeFormat().resolvedOptions().timeZone});
     if(j.error){toast(j.error,'bad');return}
-    await loadQueue();toast('Saved','ok');
+    await loadQueue();
+    var msg='Saved';
+    if(j.startsNow)msg='Saved. Starting today, within a minute.';
+    else if(j.sched&&(j.sched.state==='waiting'||j.sched.state==='next_day'))msg='Saved. Next video '+j.sched.day+' at '+j.sched.at+'.';
+    toast(msg,'ok');
   }catch(err){toast('Could not save. Try again.','bad')}
+});
+$('qskip').addEventListener('click',async function(){
+  if(!needPw())return;
+  if(!confirm('Skip the videos still waiting today?'))return;
+  try{
+    var j=await post('/queue/skip-today');
+    if(j.error){toast(j.error,'bad');return}
+    var m='Skipped.';
+    if(j.sched&&j.sched.day)m+=' Next video '+j.sched.day+' at '+j.sched.at+'.';
+    toast(m,'ok');refreshQueue();
+  }catch(err){toast('Could not skip. Try again.','bad')}
 });
 $('qnow').addEventListener('click',async function(){
   if(!needPw())return;
